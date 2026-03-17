@@ -16,6 +16,8 @@ Usage:
 What this script does (full rebuild):
     1. Reads all source files from paths defined in config.CATEGORIES
     2. Chunks documents using heading-aware splitting (Markdown) or whole-file (code/small docs)
+       For categories with child_chunk_size set: uses parent-child chunking (smaller child
+       chunks go into the index; larger parent texts are stored in parent_store.json)
     3. Builds a ChromaDB vector index with ONNX all-MiniLM-L6-v2 (~45 MB, no PyTorch)
     4. Builds a BM25 keyword index
     5. Saves output files to mcp_server/
@@ -31,6 +33,7 @@ Output files:
     bm25_index.pkl         — BM25 keyword index (rank_bm25, pickled)
     category_stats.json    — Chunk counts per category
     file_manifest.json     — File mtime cache for incremental updates
+    parent_store.json      — Parent texts for parent-child categories (omitted if none)
 
 Expected runtime (full):        3-10 minutes depending on corpus size
 Expected runtime (incremental): 10-30 seconds when only a few files changed
@@ -144,10 +147,13 @@ def main() -> None:
     out_dir = Path(__file__).parent
     logger.info("")
     logger.info("Output files:")
-    logger.info("  ChromaDB  : %s", out_dir / "chroma_db")
-    logger.info("  BM25      : %s", out_dir / "bm25_index.pkl")
-    logger.info("  Stats     : %s", out_dir / "category_stats.json")
-    logger.info("  Manifest  : %s", out_dir / "file_manifest.json")
+    logger.info("  ChromaDB      : %s", out_dir / "chroma_db")
+    logger.info("  BM25          : %s", out_dir / "bm25_index.pkl")
+    logger.info("  Stats         : %s", out_dir / "category_stats.json")
+    logger.info("  Manifest      : %s", out_dir / "file_manifest.json")
+    parent_store_path = out_dir / "parent_store.json"
+    if parent_store_path.exists():
+        logger.info("  Parent store  : %s", parent_store_path)
 
     logger.info("")
     logger.info("Next steps:")

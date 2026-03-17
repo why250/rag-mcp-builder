@@ -29,26 +29,32 @@ DATA_ROOT = Path(__file__).parent.parent
 #
 # Each key becomes a valid value for search_docs(category=...).
 # Fields:
-#   paths          — list of directories to scan (recursively)
-#   extensions     — file suffixes to include (e.g. [".md", ".txt"] or [".py"])
-#   chunk_strategy — "whole_file" | "heading"
-#                    whole_file: each file = one chunk (best for small focused files)
-#                    heading:    split at ##/### Markdown headings (best for long docs)
-#   chunk_size     — max characters per chunk (ignored for whole_file, set to 0)
-#                    guidance: 800-1200 for tutorials, 1500-2000 for API docs
-#   module_field   — (optional, default False) if True, stores the parent directory
-#                    name as a "module" label in search results
+#   paths            — list of directories to scan (recursively)
+#   extensions       — file suffixes to include (e.g. [".md", ".txt"] or [".py"])
+#   chunk_strategy   — "whole_file" | "heading"
+#                      whole_file: each file = one chunk (best for small focused files)
+#                      heading:    split at ##/### Markdown headings (best for long docs)
+#   chunk_size       — max characters per chunk (ignored for whole_file, set to 0)
+#                      guidance: 800-1200 for tutorials, 1500-2000 for API docs
+#   child_chunk_size — (optional) enables parent-child retrieval mode.
+#                      When set, chunk_size is the PARENT size (returned to LLM for context)
+#                      and child_chunk_size is the CHILD size (used for embedding/matching).
+#                      Child chunks are ~3-5x smaller than the parent. Good default: 300.
+#                      Omit (or set to None/0) to use standard single-level chunking.
+#   module_field     — (optional, default False) if True, stores the parent directory
+#                      name as a "module" label in search results
 
 CATEGORIES: dict[str, dict] = {
-    # Example: Markdown documentation files
+    # Example: Markdown documentation files with parent-child retrieval
     "docs": {
-        "paths":          [DATA_ROOT / "processed" / "docs"],
-        "extensions":     [".md"],
-        "chunk_strategy": "heading",
-        "chunk_size":     1200,
+        "paths":            [DATA_ROOT / "processed" / "docs"],
+        "extensions":       [".md"],
+        "chunk_strategy":   "heading",
+        "chunk_size":       1200,      # parent chunk size (context returned to LLM)
+        "child_chunk_size": 300,       # optional: enables parent-child mode
     },
 
-    # Example: Python code examples (each file = one self-contained script)
+    # Example: Python code examples — whole_file, no parent-child needed
     "examples": {
         "paths":          [DATA_ROOT / "raw_data" / "examples"],
         "extensions":     [".py"],
@@ -56,13 +62,14 @@ CATEGORIES: dict[str, dict] = {
         "chunk_size":     0,
     },
 
-    # Example: API reference (larger chunks for method-dense pages)
+    # Example: API reference (larger chunks, parent-child optional)
     # "api": {
-    #     "paths":          [DATA_ROOT / "processed" / "api"],
-    #     "extensions":     [".md"],
-    #     "chunk_strategy": "heading",
-    #     "chunk_size":     2000,
-    #     "module_field":   True,   # shows (subdir-name) label in results
+    #     "paths":            [DATA_ROOT / "processed" / "api"],
+    #     "extensions":       [".md"],
+    #     "chunk_strategy":   "heading",
+    #     "chunk_size":       2000,
+    #     "child_chunk_size": 400,    # optional: enable parent-child
+    #     "module_field":     True,   # shows (subdir-name) label in results
     # },
 }
 

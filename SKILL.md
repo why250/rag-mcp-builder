@@ -53,10 +53,11 @@ DATA_ROOT    = Path(__file__).parent.parent
 
 CATEGORIES = {
     "docs": {
-        "paths":          [DATA_ROOT / "processed" / "docs"],
-        "extensions":     [".md"],
-        "chunk_strategy": "heading",   # split at ## / ### boundaries
-        "chunk_size":     1200,        # max chars per chunk
+        "paths":            [DATA_ROOT / "processed" / "docs"],
+        "extensions":       [".md"],
+        "chunk_strategy":   "heading",   # split at ## / ### boundaries
+        "chunk_size":       1200,        # parent chunk size (returned to LLM)
+        "child_chunk_size": 300,         # optional: enables parent-child retrieval
     },
     "examples": {
         "paths":          [DATA_ROOT / "raw_data" / "examples"],
@@ -83,6 +84,8 @@ CATEGORY_DESCRIPTIONS = {
 Chunk strategies:
 - `whole_file` — entire file = one chunk; best for small focused files (AEL functions, code examples)
 - `heading` — split at `##`/`###` Markdown headings; best for structured docs
+
+Optional: `child_chunk_size` — enables parent-child retrieval. Child chunks (~300 chars) are indexed for precise matching; parent chunks (`chunk_size` chars) are returned to the LLM for richer context. Omit to use standard single-level chunking. See [reference.md](reference.md) → Parent-Child Retrieval.
 - `sliding` — not built-in; fall back to `heading` with a large `chunk_size`
 
 See [reference.md](reference.md) for full config options and chunk size guidance.
@@ -130,6 +133,7 @@ Expected output files:
 - `bm25_index.pkl` — BM25 keyword index
 - `category_stats.json` — chunk counts per category
 - `file_manifest.json` — mtime cache for incremental updates
+- `parent_store.json` — parent texts for parent-child categories (omitted if none)
 
 Add these to `.gitignore` (they are large and auto-regeneratable).
 

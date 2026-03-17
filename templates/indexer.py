@@ -10,6 +10,12 @@ Chunking strategies (configured per category in config.py):
   whole_file  — each file = one chunk (AEL functions, code examples)
   heading     — split at ##/### Markdown boundaries, max chunk_size chars
 
+Parent-child retrieval (optional, enabled per category via child_chunk_size):
+  When child_chunk_size is set, each file is split into:
+    - parent chunks (chunk_size chars) stored in parent_store.json
+    - child chunks  (child_chunk_size chars) stored in ChromaDB + BM25
+  Search matches on child chunks (precision), but returns parent text (context).
+
 Memory safety rules:
   - ChromaDB upsert: BATCH=100, clear list after each batch
   - Process one category at a time
@@ -40,11 +46,12 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 _HERE = Path(__file__).parent
 
-CHROMA_DIR    = _HERE / "chroma_db"
-BM25_PATH     = _HERE / "bm25_index.pkl"
-STATS_PATH    = _HERE / "category_stats.json"
-MANIFEST_PATH = _HERE / "file_manifest.json"
-COLLECTION_NAME = config.PROJECT_NAME
+CHROMA_DIR        = _HERE / "chroma_db"
+BM25_PATH         = _HERE / "bm25_index.pkl"
+STATS_PATH        = _HERE / "category_stats.json"
+MANIFEST_PATH     = _HERE / "file_manifest.json"
+PARENT_STORE_PATH = _HERE / "parent_store.json"
+COLLECTION_NAME   = config.PROJECT_NAME
 
 # ---------------------------------------------------------------------------
 # Derived settings from config.CATEGORIES
@@ -56,6 +63,12 @@ def _get_max_chunk_chars(category: str) -> int:
     if cat_cfg.get("chunk_strategy") == "whole_file":
         return 0
     return cat_cfg.get("chunk_size", 1200)
+
+
+def _get_child_chunk_size(category: str) -> int | None:
+    """Return child_chunk_size if parent-child mode is enabled, else None."""
+    val = config.CATEGORIES[category].get("child_chunk_size")
+    return int(val) if val else None
 
 
 def _get_suffixes(category: str) -> set[str]:
@@ -141,6 +154,29 @@ def _save_manifest(manifest: dict[str, dict]) -> None:
     with open(MANIFEST_PATH, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
     logger.info("File manifest saved: %d entries → %s", len(manifest), MANIFEST_PATH)
+
+
+# ---------------------------------------------------------------------------
+# Parent store — persistent dict {parent_id: parent_text}
+# ---------------------------------------------------------------------------
+
+def _load_parent_store() -> dict[str, str]:
+    """Load parent_store.json. Returns empty dict if missing or unreadable."""
+    if PARENT_STORE_PATH.exists():
+        try:
+            with open(PARENT_STORE_PATH, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:
+            logger.warning("Cannot read parent_store.json (%s) — starting fresh.", exc)
+    return {}
+
+
+def _save_parent_store(store: dict[str, str]) -> None:
+    with open(PARENT_STORE_PATH, "w", encoding="utf-8") as f:
+        json.dump(store, f, ensure_ascii=False, indent=2)
+    logger.info(
+        "Parent store saved: %d entries → %s", len(store), PARENT_STORE_PATH
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +266,63 @@ def _chunk_file(path: Path, category: str) -> list[str]:
     return _heading_chunk(text, max_chars)
 
 
+def _chunk_file_parent_child(
+    path: Path, rel_path: str, category: str
+) -> tuple[list[dict], dict[str, str]]:
+    """
+    Parent-child chunking for categories with child_chunk_size set.
+
+    Splits the file into parent chunks (chunk_size / heading strategy), then
+    splits each parent into smaller child chunks (child_chunk_size / char split).
+    Child chunks are stored in ChromaDB + BM25 for precise matching.
+    Parent texts are stored in parent_store.json and returned at query time.
+
+    Returns:
+        child_chunks — list of {"id", "text", "parent_id"} dicts
+        parent_map   — {parent_id: parent_text} for this file
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception as exc:
+        logger.warning("Cannot read %s: %s", path, exc)
+        return [], {}
+    if not text:
+        return [], {}
+
+    cat_cfg = config.CATEGORIES[category]
+    parent_size = cat_cfg.get("chunk_size", 1200)
+    child_size = _get_child_chunk_size(category) or 300
+    strategy = cat_cfg.get("chunk_strategy", "heading")
+
+    if strategy == "whole_file":
+        parent_texts = [text]
+    elif strategy == "heading":
+        parent_texts = _heading_chunk(text, parent_size)
+    else:
+        parent_texts = _char_split(text, parent_size)
+
+    child_chunks: list[dict] = []
+    parent_map: dict[str, str] = {}
+
+    for p_idx, parent_text in enumerate(parent_texts):
+        parent_id = hashlib.md5(f"{rel_path}|p{p_idx}".encode()).hexdigest()
+        parent_map[parent_id] = parent_text
+
+        child_texts = _char_split(parent_text, child_size, overlap=50)
+        if not child_texts:
+            child_texts = [parent_text]
+
+        for c_idx, child_text in enumerate(child_texts):
+            child_id = hashlib.md5(
+                f"{rel_path}|p{p_idx}|c{c_idx}".encode()
+            ).hexdigest()
+            child_chunks.append(
+                {"id": child_id, "text": child_text, "parent_id": parent_id}
+            )
+
+    return child_chunks, parent_map
+
+
 def _extract_module(path: Path, category: str) -> str:
     """
     Return a short module label for the file if module_field is enabled for this category.
@@ -306,6 +399,7 @@ def build_all() -> dict[str, int]:
     bm25_tokenized:  list[list[str]] = []
 
     file_manifest: dict[str, dict] = {}
+    parent_store:  dict[str, str]  = {}
 
     def _flush() -> None:
         nonlocal total_chunks
@@ -324,50 +418,91 @@ def build_all() -> dict[str, int]:
     for category in config.CATEGORIES:
         cat_count  = 0
         file_count = 0
+        child_size = _get_child_chunk_size(category)
         logger.info("=" * 60)
-        logger.info("Processing category: %s", category)
+        logger.info(
+            "Processing category: %s%s",
+            category,
+            f" [parent-child, child={child_size}]" if child_size else "",
+        )
 
         for file_path in _iter_category_files(category):
-            chunks = _chunk_file(file_path, category)
-            if not chunks:
-                continue
-
-            file_count += 1
-            module = _extract_module(file_path, category)
             try:
                 rel_path = str(file_path.relative_to(config.DATA_ROOT)).replace("\\", "/")
             except ValueError:
                 rel_path = str(file_path).replace("\\", "/")
 
+            module = _extract_module(file_path, category)
             file_chunk_ids: list[str] = []
-            for chunk_idx, chunk in enumerate(chunks):
-                doc_id = _doc_id(rel_path, chunk_idx)
-                file_chunk_ids.append(doc_id)
-                meta = {
-                    "category":    category,
-                    "source":      file_path.name,
-                    "source_path": rel_path,
-                    "module":      module,
-                }
+            file_parent_ids: list[str] = []
 
-                batch_texts.append(chunk)
-                batch_ids.append(doc_id)
-                batch_metas.append(meta)
+            if child_size:
+                # Parent-child mode: index child chunks, store parent texts
+                child_chunks, parent_map = _chunk_file_parent_child(
+                    file_path, rel_path, category
+                )
+                if not child_chunks:
+                    continue
+                file_count += 1
+                parent_store.update(parent_map)
+                file_parent_ids = list(parent_map.keys())
 
-                bm25_ids.append(doc_id)
-                bm25_categories.append(category)
-                bm25_tokenized.append(re.findall(r"\w+", chunk.lower()))
+                for item in child_chunks:
+                    doc_id = item["id"]
+                    chunk  = item["text"]
+                    file_chunk_ids.append(doc_id)
+                    meta = {
+                        "category":    category,
+                        "source":      file_path.name,
+                        "source_path": rel_path,
+                        "module":      module,
+                        "parent_id":   item["parent_id"],
+                    }
+                    batch_texts.append(chunk)
+                    batch_ids.append(doc_id)
+                    batch_metas.append(meta)
+                    bm25_ids.append(doc_id)
+                    bm25_categories.append(category)
+                    bm25_tokenized.append(re.findall(r"\w+", chunk.lower()))
+                    cat_count += 1
+                    if len(batch_texts) >= BATCH:
+                        _flush()
+                        logger.info("  [%s] %d chunks upserted ...", category, cat_count)
+            else:
+                # Standard mode: index chunks directly
+                chunks = _chunk_file(file_path, category)
+                if not chunks:
+                    continue
+                file_count += 1
 
-                cat_count += 1
-                if len(batch_texts) >= BATCH:
-                    _flush()
-                    logger.info("  [%s] %d chunks upserted ...", category, cat_count)
+                for chunk_idx, chunk in enumerate(chunks):
+                    doc_id = _doc_id(rel_path, chunk_idx)
+                    file_chunk_ids.append(doc_id)
+                    meta = {
+                        "category":    category,
+                        "source":      file_path.name,
+                        "source_path": rel_path,
+                        "module":      module,
+                    }
+                    batch_texts.append(chunk)
+                    batch_ids.append(doc_id)
+                    batch_metas.append(meta)
+                    bm25_ids.append(doc_id)
+                    bm25_categories.append(category)
+                    bm25_tokenized.append(re.findall(r"\w+", chunk.lower()))
+                    cat_count += 1
+                    if len(batch_texts) >= BATCH:
+                        _flush()
+                        logger.info("  [%s] %d chunks upserted ...", category, cat_count)
 
-            file_manifest[rel_path] = {
+            manifest_entry: dict = {
                 "mtime":     file_path.stat().st_mtime,
                 "chunk_ids": file_chunk_ids,
                 "category":  category,
             }
+            if file_parent_ids:
+                manifest_entry["parent_ids"] = file_parent_ids
+            file_manifest[rel_path] = manifest_entry
 
         _flush()
         category_stats[category] = cat_count
@@ -390,6 +525,12 @@ def build_all() -> dict[str, int]:
     with open(BM25_PATH, "wb") as f:
         pickle.dump(bm25_payload, f, protocol=pickle.HIGHEST_PROTOCOL)
     logger.info("BM25 index saved: %d KB", BM25_PATH.stat().st_size // 1024)
+
+    if parent_store:
+        _save_parent_store(parent_store)
+    elif PARENT_STORE_PATH.exists():
+        PARENT_STORE_PATH.unlink()
+        logger.info("Removed stale parent_store.json (no parent-child categories).")
 
     with open(STATS_PATH, "w", encoding="utf-8") as f:
         json.dump(category_stats, f, ensure_ascii=False, indent=2)
@@ -483,6 +624,9 @@ def build_incremental() -> dict[str, int]:
                 rel = str(fp).replace("\\", "/")
             current_files[rel] = fp
 
+    # Load existing parent store (may be empty if no parent-child categories)
+    parent_store = _load_parent_store()
+
     # Delete chunks for files that no longer exist
     deleted_count = 0
     for rel_path in list(manifest.keys()):
@@ -493,6 +637,8 @@ def build_incremental() -> dict[str, int]:
                     collection.delete(ids=old_ids)
                 except Exception as exc:
                     logger.warning("Could not delete chunks for %s: %s", rel_path, exc)
+            for pid in manifest[rel_path].get("parent_ids", []):
+                parent_store.pop(pid, None)
             del manifest[rel_path]
             deleted_count += 1
             logger.info("  Removed (deleted file): %s", rel_path)
@@ -528,32 +674,62 @@ def build_incremental() -> dict[str, int]:
                 collection.delete(ids=old["chunk_ids"])
             except Exception as exc:
                 logger.warning("Could not delete old chunks for %s: %s", rel_path, exc)
+            for pid in old.get("parent_ids", []):
+                parent_store.pop(pid, None)
 
-        category = _detect_category(fp)
-        chunks   = _chunk_file(fp, category)
-        if not chunks:
-            continue
-
-        module   = _extract_module(fp, category)
+        category   = _detect_category(fp)
+        module     = _extract_module(fp, category)
+        child_size = _get_child_chunk_size(category)
         new_ids: list[str] = []
+        new_parent_ids: list[str] = []
 
-        for chunk_idx, chunk in enumerate(chunks):
-            doc_id = _doc_id(rel_path, chunk_idx)
-            new_ids.append(doc_id)
-            batch_texts.append(chunk)
-            batch_ids.append(doc_id)
-            batch_metas.append({
-                "category":    category,
-                "source":      fp.name,
-                "source_path": rel_path,
-                "module":      module,
-            })
-            if len(batch_texts) >= BATCH:
-                _flush_batch()
+        if child_size:
+            child_chunks, parent_map = _chunk_file_parent_child(fp, rel_path, category)
+            if not child_chunks:
+                continue
+            parent_store.update(parent_map)
+            new_parent_ids = list(parent_map.keys())
+
+            for item in child_chunks:
+                new_ids.append(item["id"])
+                batch_texts.append(item["text"])
+                batch_ids.append(item["id"])
+                batch_metas.append({
+                    "category":    category,
+                    "source":      fp.name,
+                    "source_path": rel_path,
+                    "module":      module,
+                    "parent_id":   item["parent_id"],
+                })
+                if len(batch_texts) >= BATCH:
+                    _flush_batch()
+        else:
+            chunks = _chunk_file(fp, category)
+            if not chunks:
+                continue
+
+            for chunk_idx, chunk in enumerate(chunks):
+                doc_id = _doc_id(rel_path, chunk_idx)
+                new_ids.append(doc_id)
+                batch_texts.append(chunk)
+                batch_ids.append(doc_id)
+                batch_metas.append({
+                    "category":    category,
+                    "source":      fp.name,
+                    "source_path": rel_path,
+                    "module":      module,
+                })
+                if len(batch_texts) >= BATCH:
+                    _flush_batch()
 
         _flush_batch()
 
-        manifest[rel_path] = {"mtime": mtime, "chunk_ids": new_ids, "category": category}
+        manifest_entry: dict = {
+            "mtime": mtime, "chunk_ids": new_ids, "category": category,
+        }
+        if new_parent_ids:
+            manifest_entry["parent_ids"] = new_parent_ids
+        manifest[rel_path] = manifest_entry
 
         if old:
             modified += 1
@@ -569,6 +745,11 @@ def build_incremental() -> dict[str, int]:
     )
 
     _rebuild_bm25_from_chroma(collection)
+
+    if parent_store:
+        _save_parent_store(parent_store)
+    elif PARENT_STORE_PATH.exists():
+        PARENT_STORE_PATH.unlink()
 
     _save_manifest(manifest)
 
